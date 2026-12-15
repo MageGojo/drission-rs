@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["full"] }
 
 没有 Rust 工具链时，从 [GitHub Releases](https://github.com/MageGojo/drission-rs/releases/latest) 或 [GitCode](https://gitcode.com/Roufsi/drission-rs) 下载对应平台的 `drs`。`install/` 里的脚本默认安装最新版。
 
-默认会使用本机 Chrome，也识别 Edge、Brave、Chromium。
+默认使用本机 Chrome，也识别 Edge、Brave、Chromium。**macOS 无头模式例外**：库和 `drs` 默认使用独立的 Chrome for Testing，避免后台任务占用日常 Chrome 的 Dock 打开入口。首次运行会在找不到测试版时自动下载并缓存。
 
 ## 使用示例
 
@@ -112,6 +112,8 @@ drs --json stop
 `snapshot` 返回页面大纲，每个可操作的元素带有 `ref=e1` 这样的编号。点击时使用当次返回的编号。`--json` 便于脚本读取。
 
 `stop` 会结束后台进程和浏览器。登录状态写在磁盘上的 profile 里，下次 `ensure-serve` 仍然可用。
+
+macOS 从旧版升级时，先执行一次 `drs stop`，再重启 MCP 或运行 `drs ensure-serve --headless`。如果设置了 `CHROME_BIN`、`DRISSION_CHROME` 或库的 `binary_path`，请确认它们没有指向日常 Chrome。[离线准备测试版](docs/Chrome自动下载.md)
 
 监听自己站点的接口、导出 PDF、切换测试账号：
 

@@ -73,8 +73,9 @@ impl ChromiumBrowser {
     /// 窗口大小、反检测开关、指定可执行文件、持久 profile、UA/地区/代理覆盖、额外参数。
     ///
     /// **默认启用反检测**(过 Cloudflare 盾的基础设施):反检测启动参数 + 导航前注入 +
-    /// **不调用 `Runtime.enable`**(经典 CDP 探测泄漏)。找不到系统浏览器且未指定 `binary_path`
-    /// 时**自动下载** Chrome for Testing。只想定位/不下载用 [`Self::find_chrome`]。
+    /// **不调用 `Runtime.enable`**(经典 CDP 探测泄漏)。macOS 无头自动选择独立的
+    /// Chrome for Testing,其它情况优先本机浏览器。缺少时自动下载测试版。
+    /// 显式 `binary_path` 优先。只想定位桌面浏览器用 [`Self::find_chrome`]。
     pub async fn launch(opts: ChromiumOptions) -> Result<Self> {
         opts.validate()?;
         if opts.engine.is_lightpanda() {
@@ -82,7 +83,7 @@ impl ChromiumBrowser {
         }
         let exe = match opts.binary_path.clone() {
             Some(p) => p,
-            None => fetch::ensure_chrome().await?,
+            None => fetch::ensure_chrome_for_launch(opts.headless).await?,
         };
         let persist = opts.user_data_dir.is_some();
         let dir = match opts.user_data_dir.clone() {
@@ -186,20 +187,8 @@ impl ChromiumBrowser {
     ) -> Result<Self> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| Error::msg(format!("CDP: 建 user-data-dir 失败: {e}")))?;
-        // 持久 profile 复用时上次运行可能残留单例/端口标记:
-        // - 残留的 `DevToolsActivePort` 会让我们读到**已失效的旧端口** → 连 `/json/version` 失败;
-        // - 残留的 `SingletonLock` 等会让新 Chrome 误判 "profile 占用中" 而直接退出。
-        // 启动前清掉这些陈旧标记(本方法约定同一 profile 同一时刻只有一个受控浏览器)。临时 profile 下为 no-op。
-        for stale in [
-            "DevToolsActivePort",
-            "SingletonLock",
-            "SingletonCookie",
-            "SingletonSocket",
-            // 删除版本标记:避免「锁定较旧主版本」时 Chrome 因 profile 由更新版本创建而拒绝打开(降级保护)。
-            "Last Version",
-        ] {
-            let _ = std::fs::remove_file(dir.join(stale));
-        }
+        // 让浏览器自己判断 profile 锁是否过期。其它实例可能仍在使用该目录,
+        // 不移除它的单例锁、版本标记,也不接管它的 DevToolsActivePort。
         let mut cmd = tokio::process::Command::new(exe);
         // 受库管理的基础参数(用户参数不得覆盖,见 ChromiumOptions::validate)。
         // 用**已知空闲端口**而非 `0`:部分 Chromium 变体(如 CloakBrowser)**不写 `DevToolsActivePort` 文件**,
@@ -369,7 +358,7 @@ impl ChromiumBrowser {
         cmd.stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| Error::msg(format!("CDP: 启动浏览器失败({}): {e}", exe.display())))?;
 
@@ -380,14 +369,7 @@ impl ChromiumBrowser {
             .raw_handle()
             .and_then(|h| crate::transport::JobHandle::create_for(h as _));
 
-        // 等 DevTools 端点就绪并取浏览器级 WS 端点:**主路径**用我们指定的已知端口轮询 `/json/version`
-        // (不依赖 `DevToolsActivePort` 文件——CloakBrowser 等不写它);**兜底**再读该文件(万一端口写到了别处)。
-        let ws_url = wait_for_ws_url(
-            debug_port,
-            &dir.join("DevToolsActivePort"),
-            Duration::from_secs(30),
-        )
-        .await?;
+        let ws_url = wait_for_ws_url(debug_port, &mut child, Duration::from_secs(30)).await?;
         let ws = crate::transport::ws_connect(&ws_url).await?;
         Ok(Self {
             conn: Connection::from_ws(ws),
@@ -914,25 +896,22 @@ fn pick_free_port() -> Result<u16> {
     Ok(port)
 }
 
-/// 轮询取浏览器级 WebSocket 端点:**主路径**用已知 `port` 打 `/json/version`;
-/// **兜底**读 `DevToolsActivePort` 文件(若浏览器把端口写到了别处)。每次尝试都带超时,绝不无限等待。
-async fn wait_for_ws_url(port: u16, devtools_file: &Path, timeout: Duration) -> Result<String> {
+/// 仅轮询本次启动指定的端口。已有实例持有 profile 时,新进程可能以 0 退出。
+async fn wait_for_ws_url(
+    port: u16,
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> Result<String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(Error::msg(format!(
+                "CDP: 浏览器在调试端口就绪前退出({status}),请检查启动参数或用户数据目录是否已被占用"
+            )));
+        }
         match browser_ws_url(&format!("http://127.0.0.1:{port}")).await {
             Ok(url) => return Ok(url),
             Err(e) => {
-                // 兜底:浏览器若写了 DevToolsActivePort 且端口与我们指定的不同,用它再试一次。
-                if let Ok(s) = std::fs::read_to_string(devtools_file) {
-                    if let Some(p) = s.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
-                        if p != port {
-                            if let Ok(url) = browser_ws_url(&format!("http://127.0.0.1:{p}")).await
-                            {
-                                return Ok(url);
-                            }
-                        }
-                    }
-                }
                 if std::time::Instant::now() >= deadline {
                     return Err(Error::msg(format!(
                         "CDP: 等待调试端点就绪超时(端口 {port});最后错误: {e}"
@@ -992,6 +971,37 @@ pub(crate) async fn browser_ws_url(http: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_launch_leaves_existing_profile_markers_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("drs-busy-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir(&dir).unwrap();
+        let markers = [
+            "SingletonLock",
+            "SingletonCookie",
+            "SingletonSocket",
+            "DevToolsActivePort",
+            "Last Version",
+        ];
+        for name in markers {
+            std::fs::write(dir.join(name), b"owned by another browser").unwrap();
+        }
+        // 模拟启动器发现 profile 已被占用立即退出。不启动桌面浏览器。
+        let opts = ChromiumOptions::new()
+            .headless(true)
+            .binary_path("/usr/bin/false")
+            .user_data_dir(&dir);
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), ChromiumBrowser::launch(opts)).await;
+        let intact = markers.iter().all(|name| {
+            std::fs::read(dir.join(name)).is_ok_and(|bytes| bytes == b"owned by another browser")
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(intact, "不得清除其它实例的锁、调试端口或版本信息");
+        assert!(matches!(result, Ok(Err(_))), "子进程已退出时应立即报错");
+    }
 
     #[tokio::test]
     async fn resolve_ws_url_passthrough() {

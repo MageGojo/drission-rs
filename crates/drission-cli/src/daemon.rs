@@ -210,6 +210,16 @@ pub async fn ensure_daemon(
         return read_state_file().await;
     }
 
+    // 首次下载可能超过后台进程的 30 秒就绪窗口。在前台准备好,下载失败
+    // 也能把具体错误交给调用者,而不是丢进已脱离的 serve 的 stderr。
+    #[cfg(all(target_os = "macos", feature = "cdp"))]
+    if backend == BackendKind::Cdp && headless {
+        drission::cdp::fetch::ensure_chrome_for_launch(headless).await?;
+        if daemon_is_healthy().await {
+            return read_state_file().await;
+        }
+    }
+
     spawn_daemon(backend, headless, user_data_dir)?;
 
     for _ in 0..60 {

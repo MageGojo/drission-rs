@@ -104,15 +104,24 @@ fn chrome_exe_name(platform: &str) -> &'static str {
 ///
 /// 优先级见[模块文档](self):环境变量 / 系统已装 → 缓存 → 下载当前平台 Stable。
 pub async fn ensure_chrome() -> Result<PathBuf> {
-    // 1 + 2. 环境变量与系统已安装(locate 内部已涵盖 CHROME_BIN/DRISSION_CHROME、安装路径、
-    //        Windows 注册表、PATH 扫描)。优先用真实系统浏览器。
-    if let Ok(p) = super::locate::chrome_path() {
+    ensure_chrome_for_launch(false).await
+}
+
+/// 按启动模式预取 Chromium。macOS 无头默认只用独立的 Chrome for Testing,
+/// 仍尊重显式 CHROME_BIN / DRISSION_CHROME。其它情况与 [`ensure_chrome`] 一致。
+pub async fn ensure_chrome_for_launch(headless: bool) -> Result<PathBuf> {
+    if let Some(p) = super::locate::chrome_path_for_launch(headless) {
         tracing::debug!(path = %p.display(), "使用系统已定位的 Chrome");
         return Ok(p);
     }
-    // 3 + 4. 缓存命中或下载当前平台。
     let platform = cft_platform()?;
-    download_chrome_for(platform, DEFAULT_CHANNEL).await
+    let result = download_chrome_for(platform, DEFAULT_CHANNEL).await;
+    if cfg!(target_os = "macos") && headless {
+        return result.map_err(|e| Error::msg(format!(
+            "CDP: macOS 无头模式需要独立的 Chrome for Testing,请检查下载或用 DRISSION_CHROME 指定测试版可执行文件: {e}"
+        )));
+    }
+    result
 }
 
 /// 确保**指定平台**的 Chrome for Testing 已下载到缓存,返回其可执行文件路径。

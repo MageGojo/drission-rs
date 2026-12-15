@@ -66,7 +66,7 @@ let win = download_chrome_for("win64", "Stable").await?;
 
 // 3) ChromiumBrowser 便捷:
 let exe = ChromiumBrowser::download_chrome().await?;   // = ensure_chrome
-let browser = ChromiumBrowser::launch(ChromiumOptions::new().headless(true)).await?; // 找不到系统 Chrome 会自动下载
+let browser = ChromiumBrowser::launch(ChromiumOptions::new().headless(true)).await?;
 ```
 
 ### 解析优先级(`ensure_chrome`)
@@ -76,5 +76,17 @@ let browser = ChromiumBrowser::launch(ChromiumOptions::new().headless(true)).awa
 3. 缓存 `~/.cache/drission/chrome/<platform>` 中已下载的 CfT;
 4. 从 Chrome for Testing 下载当前平台最新 Stable。
 
-> `launch(opts)` / `launch_default()` 先 `ensure_chrome()`(定位或下载)再启动 —— 默认开箱即用;
-> 只想定位、不想触发下载用 `find_chrome()`(仅 `locate`,不下载)。
+只想定位桌面浏览器、不触发下载时，用 `ChromiumBrowser::find_chrome()`。
+
+### macOS 无头启动与离线准备
+
+`ChromiumBrowser::launch`、`drs serve --headless` 和无头 MCP 使用相同的选择规则。
+macOS 下，即使用独立 profile，Dock 也可能把打开请求交给同一应用的无头实例。因此无头模式按以下顺序选择：
+
+1. 显式 `binary_path` 或有效的 `CHROME_BIN`、`DRISSION_CHROME`。请勿指向日常浏览器。
+2. 系统或用户 `Applications` 下的 Chrome for Testing。
+3. 已缓存的测试版；未命中则下载 Stable。失败时返回错误，不回退到日常 Chrome。
+
+离线环境可预置上文的缓存，或把官方压缩包放在 `$DRISSION_CACHE/chrome/chrome-<platform>.zip`。
+也可在联网时调用 `drission::cdp::fetch::ensure_chrome_for_launch(true).await?` 提前准备。
+有头模式和其他平台仍按原顺序定位。升级后，已运行的旧 daemon 需先用 `drs stop` 停止，下一次启动才会使用新规则。

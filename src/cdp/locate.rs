@@ -19,19 +19,44 @@ use crate::{Error, Result};
 ///
 /// 找不到时返回错误,提示安装 Google Chrome 或设置 `CHROME_BIN`。
 pub fn chrome_path() -> Result<PathBuf> {
+    chrome_path_for_launch(false).ok_or_else(|| {
+        Error::msg(
+            "CDP: 未找到 Chrome/Edge/Brave/Chromium。请安装 Google Chrome,\
+             或用环境变量 CHROME_BIN / DRISSION_CHROME 指定浏览器可执行文件路径。",
+        )
+    })
+}
+
+/// 仅查本地。返回 None 时由 fetch 复用缓存或下载测试版,不能再回退到桌面应用。
+pub(super) fn chrome_path_for_launch(headless: bool) -> Option<PathBuf> {
     // 1. 显式环境变量(库专用 `DRISSION_CHROME` 与通用 `CHROME_BIN` 都认)。
     for var in ["CHROME_BIN", "DRISSION_CHROME"] {
         if let Some(v) = std::env::var_os(var) {
             let pb = PathBuf::from(v);
             if pb.is_file() {
-                return Ok(pb);
+                return Some(pb);
             }
         }
     }
 
+    automatic_chrome_path(headless)
+}
+
+fn automatic_chrome_path(headless: bool) -> Option<PathBuf> {
+    // macOS 可能把 Dock 的「打开」交给同一应用的无头进程。独立 profile
+    // 不能隔离应用身份,因此这里也不能继续沿 PATH 搜索普通浏览器。
+    if cfg!(target_os = "macos") && headless {
+        let app =
+            "Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+        return first_existing(
+            std::iter::once(PathBuf::from("/").join(app))
+                .chain(dirs::home_dir().map(|home| home.join(app))),
+        );
+    }
+
     // 2. 各平台常见安装路径(Chrome 优先)。
     if let Some(p) = first_existing(install_candidates()) {
-        return Ok(p);
+        return Some(p);
     }
 
     // 3. Windows 注册表 App Paths(对标 DrissionPage)。
@@ -39,19 +64,12 @@ pub fn chrome_path() -> Result<PathBuf> {
     if let Some(s) = from_registry() {
         let pb = PathBuf::from(&s);
         if pb.is_file() {
-            return Ok(pb);
+            return Some(pb);
         }
     }
 
     // 4. 系统 PATH 扫描。
-    if let Some(p) = from_path_env() {
-        return Ok(p);
-    }
-
-    Err(Error::msg(
-        "CDP: 未找到 Chrome/Edge/Brave/Chromium。请安装 Google Chrome,\
-         或用环境变量 CHROME_BIN / DRISSION_CHROME 指定浏览器可执行文件路径。",
-    ))
+    from_path_env()
 }
 
 /// 各平台常见安装路径(Chrome 优先,然后 Chromium / Brave / Edge)。
@@ -118,7 +136,7 @@ fn install_candidates() -> Vec<PathBuf> {
 }
 
 /// 返回第一个存在的可执行文件。
-fn first_existing(paths: Vec<PathBuf>) -> Option<PathBuf> {
+fn first_existing(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     paths.into_iter().find(|p| p.is_file())
 }
 
@@ -211,6 +229,19 @@ fn from_registry() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_headless_selection_keeps_macos_desktop_apps_out() {
+        let headless = automatic_chrome_path(true);
+        if cfg!(target_os = "macos") {
+            // 没装测试版时必须交给 fetch,即使机器有系统 Chrome。
+            assert!(headless.is_none_or(|path| path.ends_with(
+                "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+            )));
+        } else {
+            assert_eq!(headless, automatic_chrome_path(false));
+        }
+    }
 
     #[test]
     fn install_candidates_nonempty_and_chromium_family() {

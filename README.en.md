@@ -27,7 +27,7 @@ tokio = { version = "1", features = ["full"] }
 
 Without a Rust toolchain, download `drs` from [GitHub Releases](https://github.com/MageGojo/drission-rs/releases/latest) or the [GitCode](https://gitcode.com/Roufsi/drission-rs) mirror. Scripts in `install/` fetch the latest build.
 
-The default browser is local Google Chrome. Edge, Brave, and Chromium are also recognized.
+The default browser is local Google Chrome. Edge, Brave, and Chromium are also recognized. **Headless on macOS:** the library and `drs` use a separate Chrome for Testing app by default so a background session does not intercept Dock launches of your regular Chrome. The first run downloads and caches it if needed.
 
 ## Examples
 
@@ -110,6 +110,8 @@ drs --json stop
 `snapshot` returns an outline. Each control has a `ref` such as `e1`. Click the ref from that snapshot. `--json` is for scripts.
 
 `stop` ends the background process and the browser. Cookies stay in the on-disk profile and are available on the next `ensure-serve`.
+
+When upgrading on macOS, run `drs stop` once, then restart MCP or run `drs ensure-serve --headless`. Explicit `binary_path`, `CHROME_BIN`, and `DRISSION_CHROME` overrides take precedence. Avoid pointing them at your everyday Chrome.
 
 Listen to your own API, save a PDF, or switch a test account:
 
