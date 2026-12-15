@@ -454,6 +454,8 @@ drs mcp --backend cdp --headless
 - Cursor 重启 MCP server(改配置、重开窗口、会话结束)不会杀掉浏览器,登录态和已开标签仍在。
 - daemon 用固定 profile,即使 daemon 本身重启,Chrome 复用同一 profile,cookie/登录不丢。
 
+只希望实际使用浏览器时再启动 daemon，可用 `drs mcp --headless --lazy`。握手、ping、列举工具和仅访问本地文件的工具不会触发启动。不能与 `--standalone` 同用。
+
 想让 MCP 在自己进程内单独持有浏览器(一次性、不常驻场景),加 `--standalone`:
 
 ```bash
@@ -565,28 +567,34 @@ browser_download { "action": "list" }
 
 ref 失效时错误码为 **`stale_ref`**(hint:`call browser_snapshot again and use a fresh ref`),不要盲目重试旧 `eN`。
 
-## 一键接入 Cursor / Codex(`drs setup`)
+## 接入 Gemini CLI、Claude Code 等 MCP 客户端（`drs setup`）
 
-`drs setup` 自动把 `drs` 写成 Cursor 和 Codex 的 MCP server,免得手写 JSON/TOML:
+在项目根目录选择一个目标，先预览，再写入。默认生成本机 `drs` 的绝对路径；不要把含个人路径的配置提交到公共仓库。
 
 ```bash
-drs setup                       # 默认两家都配:Cursor 项目 .cursor/mcp.json + Codex ~/.codex/config.toml
-drs setup --target cursor       # 只配 Cursor
-drs setup --target codex        # 只配 Codex
-drs setup --scope global        # Cursor 写全局 ~/.cursor/mcp.json(默认 project)
-drs setup --dir /path/to/proj   # 指定 Cursor 项目根(默认当前目录)
-drs setup --no-headless         # 生成的 server 命令去掉 --headless(想看有头浏览器)
-drs --json setup --dry-run      # 只打印计划、不落盘
+drs --json setup --target gemini --dry-run
+drs setup --target gemini
+gemini mcp list
 ```
 
-行为要点:
+在 Gemini CLI 的受信任项目中，`gemini mcp list` 应显示 Connected，交互会话用 `/mcp` 查看工具。Disabled 表示需要检查工作区信任、客户端开关或策略。配置不会自动设置信任或跳过工具审批。
 
-- `command` 写当前 `drs` 可执行文件的**绝对路径**(`std::env::current_exe()`),避免编辑器起 MCP 时 `PATH` 找不到。
-- Cursor 写 `.cursor/mcp.json`,**合并**已有 `mcpServers`(不覆盖别的 server);Codex 写 `[mcp_servers.drs]` 表,保留 `config.toml` 里其它表,重复运行是幂等 upsert。
-- 生成的 server 命令是 `drs mcp --backend cdp --headless`,即默认 attach 常驻持久浏览器(见 [`mcp-持久浏览器.md`](mcp-持久浏览器.md))。
-- `--name` 可改 server 名(默认 `drs`)。
+| `--target` | 客户端 | 项目（默认） | `--scope global` |
+|---|---|---|---|
+| `gemini` / `gemini-cli` | Gemini CLI | `.gemini/settings.json` | `~/.gemini/settings.json` |
+| `claude` / `claude-code` | Claude Code | `.mcp.json` | `~/.claude.json` |
+| `qwen` / `qwen-code` | Qwen Code | `.qwen/settings.json` | `~/.qwen/settings.json` |
+| `antigravity` / `agy` | Antigravity CLI | `.agents/mcp_config.json` | `~/.gemini/config/mcp_config.json` |
+| `copilot` | Copilot CLI、VS Code 原生 Copilot | `.mcp.json` | `$COPILOT_HOME/mcp-config.json`（默认 `~/.copilot`） |
+| `vscode` | VS Code 编辑器管理的兼容格式 | `.vscode/mcp.json` | 系统配置目录下的 `Code/User/mcp.json` |
+| `cursor` | Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` |
+| `codex` | Codex | 始终为用户级 | `~/.codex/config.toml` |
 
-配好后重启 Cursor / Codex 即生效。给 AI 的话术:先 `curl -fsSL https://raw.githubusercontent.com/MageGojo/drission-rs/main/install/drs-install.sh | sh` 装 CLI,再 `drs setup`,之后抓「难获取」的页面(登录态/反爬/Cloudflare/动态渲染)一律走 `drs` 的 `browser_*` / `network_*` 工具。
+不指定 `--target`（即 `both`）仍只配置 Cursor 和 Codex。前六个目标默认使用 `drs mcp --backend cdp --headless --lazy`，检查连接不会启动浏览器。Cursor、Codex 和手动运行 `drs mcp` 保留原有启动时机。已启动的共享浏览器需用 `drs stop` 停止。
+
+- `--dir <项目目录>` 指定项目根；`--no-headless` 显示窗口；`--tools browser` 扩展工具组；`--name` 指定服务名。
+- JSON 使用 `mcpServers`，编辑器兼容格式使用 `servers`。保留其它服务、同名条目的额外环境变量和工具限制；不覆盖同名远程服务。现有文件必须是有效 JSON，含注释或尾逗号时会报错而不写回。Codex 使用 TOML。
+- Claude Code 与 Copilot 的项目路径相同；需要分开时使用不同的 `--name`。更新后重新加载客户端。
 
 ## OCR
 

@@ -182,9 +182,7 @@ impl ServerHandler for DrsMcp {
             .with_server_info(
                 Implementation::new("drs", env!("CARGO_PKG_VERSION"))
                     .with_title("drs browser")
-                    .with_description(
-                        "Persistent browser MCP. Cursor agent id is usually `user-drs` (config key `drs`).",
-                    ),
+                    .with_description("Persistent browser tools over MCP stdio."),
             )
             .with_instructions(mcp_instructions(self.toolset))
     }
@@ -1282,26 +1280,27 @@ pub async fn run_mcp(
     headless: bool,
     user_data_dir: Option<PathBuf>,
     standalone: bool,
+    lazy: bool,
     tools: McpToolset,
 ) -> Result<()> {
     let mcp = if standalone {
         DrsMcp::standalone(backend, headless, user_data_dir, tools).await?
     } else {
-        // Bring up (or reuse) the shared persistent daemon before serving, so
-        // that MCP browser commands attach to the long-lived daemon browser
-        // instead of a per-process one. `ensure_daemon` writes nothing to our
-        // stdout, keeping the stdio JSON-RPC channel clean.
+        // Lazy clients must be able to initialize and list tools with no
+        // browser. exec_daemon already ensures the daemon on the first call.
         let config = DaemonConfig {
             backend,
             headless,
             user_data_dir,
         };
-        daemon::ensure_daemon(
-            config.backend,
-            config.headless,
-            config.user_data_dir.clone(),
-        )
-        .await?;
+        if !lazy {
+            daemon::ensure_daemon(
+                config.backend,
+                config.headless,
+                config.user_data_dir.clone(),
+            )
+            .await?;
+        }
         DrsMcp::attached(config, tools)
     };
     let service = mcp.serve(stdio()).await?;
@@ -1883,14 +1882,14 @@ fn mcp_instructions(toolset: McpToolset) -> String {
     };
     format!(
         r#"drs persistent browser MCP (toolset={profile}).
-Cursor agent server id is usually `user-drs` (mcp.json key `drs`).
+Use the tool names and argument schemas advertised by tools/list.
 
 Preferred loop: browser_snapshot → browser_click/type/press/wait with ref → optional return_snapshot=true.
 Do NOT use browser_html/browser_ax on heavy pages; prefer browser_snapshot / browser_extract.
 Capture XHR with browser_network action=listen then wait/inspect — already in core, do not require DRS_MCP_TOOLS=browser.
 console start opens Runtime.enable — skip on Cloudflare/anti-bot pages. Start browser_download before clicking download.
 
-Stable core schemas (session-cacheable; after one GetMcpTools for this server, reuse these args):
+Core tool examples (when advertised):
 - browser_open {{url}}
 - browser_snapshot {{budget_ms?, max_items?, max_text_chars?, max_markdown_chars?}}
 - browser_extract {{url?, wait_selector?, pass_cf?, include_markdown?}}

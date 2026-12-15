@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
                 args.headless,
                 user_data_dir,
                 args.standalone,
+                args.lazy,
                 args.tools,
             )
             .await?;

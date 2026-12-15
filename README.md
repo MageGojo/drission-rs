@@ -2,7 +2,7 @@
 
 用 Rust 控制本机 Chrome，对你自己的网站做自动化测试：打开页面、填写、点击、核对结果。
 
-同一仓库提供命令行 `drs`，给终端脚本和 Cursor / Codex 用。当前版本 **0.6.6**，库和 `drs` 使用同一版本号。
+同一仓库提供命令行 `drs`，供终端脚本和 Gemini CLI、Claude Code、Cursor、Codex 等 MCP 客户端使用。当前版本 **0.6.6**，库和 `drs` 使用同一版本号。
 
 [![crates.io](https://img.shields.io/crates/v/drission.svg)](https://crates.io/crates/drission)
 [![docs.rs](https://docs.rs/drission/badge.svg)](https://docs.rs/drission)
@@ -166,12 +166,19 @@ let browser = lease.launch().await?;
 let listen = tab.network().filter("/api/").method("POST").listen().await?;
 ```
 
-### 接到 Cursor / Codex
+### 连接 Gemini CLI、Claude Code 等 MCP 客户端
+
+在要使用的项目目录中执行：
 
 ```bash
-drs setup --dry-run
-drs setup
+drs setup --target gemini --dry-run
+drs setup --target gemini
+gemini mcp list
 ```
+
+在 Gemini CLI 中用 `/mcp` 查看工具。若显示 Disabled，先检查项目是否受信任。不要为了接入而自动批准工具调用。
+
+其他客户端用 `--target claude`、`qwen`、`antigravity`、`copilot`、`vscode`、`cursor` 或 `codex`。不指定目标仍然只配置 Cursor 和 Codex。新接入的六个客户端默认加 `--lazy`：查看工具列表不会启动浏览器，第一次使用浏览器工具时才启动或复用。
 
 `setup` 会在现有 MCP 配置里增加 `drs`，不覆盖其他服务。默认可以开页、读取大纲、点击、截图和查看网络。PDF、录制和 Context 需要把 `DRS_MCP_TOOLS` 设为 `browser` 或 `all`，然后重新加载 MCP。
 

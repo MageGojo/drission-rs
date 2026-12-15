@@ -2,7 +2,7 @@
 
 Control a local Chrome from Rust and test a site you operate: open a page, fill a form, click, and check the result.
 
-The same repository ships `drs`, a command-line tool for scripts and for Cursor / Codex. Current release: **0.6.6**. The library and `drs` share that version.
+The same repository ships `drs`, a command-line tool for scripts and MCP clients such as Gemini CLI, Claude Code, Cursor, and Codex. Current release: **0.6.6**. The library and `drs` share that version.
 
 [![crates.io](https://img.shields.io/crates/v/drission.svg)](https://crates.io/crates/drission)
 [![docs.rs](https://docs.rs/drission/badge.svg)](https://docs.rs/drission)
@@ -164,12 +164,17 @@ Use this to confirm your own API calls.
 let listen = tab.network().filter("/api/").method("POST").listen().await?;
 ```
 
-### Connect Cursor / Codex
+### Connect Gemini CLI, Claude Code, and other MCP clients
+
+From the project you want to use:
 
 ```bash
-drs setup --dry-run
-drs setup
+drs setup --target gemini --dry-run
+drs setup --target gemini
+gemini mcp list
 ```
+
+Use `/mcp` in Gemini CLI to inspect the tools. If the server is disabled, check workspace trust. Other targets are `claude`, `qwen`, `antigravity`, `copilot`, `vscode`, `cursor`, and `codex`. Omitting `--target` still configures only Cursor and Codex. The six new clients use `--lazy` so listing tools does not launch a browser. The first browser call starts or reuses the shared daemon.
 
 `setup` adds a `drs` entry to the existing MCP config and leaves other servers in place. The default tool set can open pages, read the outline, click, take screenshots, and inspect the network. For PDF, recording, and contexts, set `DRS_MCP_TOOLS` to `browser` or `all`, then reload MCP.
 

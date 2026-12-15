@@ -29,6 +29,8 @@
 2. 所有 `browser_*` / `network_*` 工具调用不再锁本进程的浏览器，而是走 `daemon::send_to_daemon(command)` 发到 daemon。
 3. 浏览器状态全部留在 daemon 进程；MCP 进程本身无状态，随便重启。
 
+`--lazy` 仅推迟启动时机。初始化、ping 和列举工具不启动浏览器；首次浏览器操作由 `exec_daemon` 按需启动或复用。CLI 与 MCP 仍共享标签，关闭 MCP 客户端不会终止已启动的 daemon。新客户端的 `drs setup` 默认生成此参数。不能与 `--standalone` 同用。
+
 `--standalone` 回退旧行为: MCP 在自己进程内持有浏览器（用于不想常驻 daemon 的一次性场景）。
 
 实现: `DrsMcp` 内部持有 `DrsBackend` 枚举:

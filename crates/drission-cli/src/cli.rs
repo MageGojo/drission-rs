@@ -47,7 +47,7 @@ pub enum Command {
     EnsureServe(RunBrowserArgs),
     /// Start the stdio MCP server (attaches to the persistent daemon browser).
     Mcp(McpArgs),
-    /// Auto-configure the `drs` MCP server for Cursor and/or Codex.
+    /// Configure drs as a local stdio MCP server for an AI client.
     Setup(SetupArgs),
     /// Show daemon status.
     Status,
@@ -1168,13 +1168,13 @@ pub struct RunBrowserArgs {
 
 #[derive(Debug, Args, Clone)]
 pub struct SetupArgs {
-    /// Which client(s) to configure.
+    /// Select an MCP client. The default `both` still means Cursor and Codex.
     #[arg(long, value_enum, default_value = "both")]
     pub target: SetupTarget,
-    /// Cursor config scope: project-local `.cursor/mcp.json` or global `~/.cursor/mcp.json`.
+    /// Configuration scope. Codex always uses its user config.
     #[arg(long, value_enum, default_value = "project")]
     pub scope: SetupScope,
-    /// Project directory for project-scoped Cursor config. Defaults to the current directory.
+    /// Project directory for project-scoped config. Defaults to the current directory.
     #[arg(long)]
     pub dir: Option<PathBuf>,
     /// Browser backend written into the MCP server entry.
@@ -1187,7 +1187,7 @@ pub struct SetupArgs {
     /// Cursor shows user-scoped entries as `user-<name>` (e.g. config `drs` → agent id `user-drs`).
     #[arg(long, default_value = "drs")]
     pub name: String,
-    /// Tool surface written into Cursor/Codex MCP `env.DRS_MCP_TOOLS` (default `core`).
+    /// Tool surface written into MCP `env.DRS_MCP_TOOLS` (default `core`).
     #[arg(long, value_enum, default_value_t = McpToolset::Core)]
     pub tools: McpToolset,
     /// Print the planned changes without writing any files.
@@ -1211,6 +1211,9 @@ pub struct McpArgs {
     /// shared persistent `drs serve` daemon.
     #[arg(long)]
     pub standalone: bool,
+    /// Defer shared browser startup until a browser tool runs.
+    #[arg(long, conflicts_with = "standalone")]
+    pub lazy: bool,
     /// MCP tool surface. Default `core` keeps agent tool lists small;
     /// use `browser` / `identity` / `all` when you need the rest.
     #[arg(long, value_enum, default_value_t = McpToolset::Core, env = "DRS_MCP_TOOLS")]
@@ -1877,6 +1880,13 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_lazy_only_applies_to_shared_sessions() {
+        let cli = Cli::try_parse_from(["drs", "mcp", "--lazy"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp(args) if args.lazy && !args.standalone));
+        assert!(Cli::try_parse_from(["drs", "mcp", "--lazy", "--standalone"]).is_err());
     }
 
     #[test]

@@ -1,13 +1,9 @@
-//! `drs setup`: auto-configure the `drs` MCP server for Cursor and/or Codex.
-//!
-//! The whole point is that an AI agent (or a first-time user) can run a single
-//! command and have the `drs` browser MCP wired into their editor, so that any
-//! "hard to get" web data (login-gated, anti-bot, Cloudflare, JS-rendered) is
-//! fetched through the persistent `drs` browser instead of raw HTTP.
+//! Merge local stdio MCP entries into the selected client configuration.
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{BackendKind, JsonResponse, McpToolset};
@@ -22,15 +18,33 @@ pub enum SetupTarget {
     Cursor,
     /// Configure Codex only.
     Codex,
+    /// Gemini CLI (.gemini/settings.json).
+    #[value(alias = "gemini-cli")]
+    Gemini,
+    /// Claude Code (project .mcp.json or user .claude.json).
+    #[value(alias = "claude-code")]
+    Claude,
+    /// Qwen Code (.qwen/settings.json).
+    #[value(alias = "qwen-code")]
+    Qwen,
+    /// Antigravity CLI (.agents/mcp_config.json in a workspace).
+    #[value(alias = "agy")]
+    Antigravity,
+    /// GitHub Copilot CLI and the native Copilot harness in VS Code.
+    #[value(alias = "github-copilot")]
+    Copilot,
+    /// VS Code editor-managed servers (.vscode/mcp.json).
+    #[value(alias = "vs-code")]
+    Vscode,
 }
 
-/// Where to write the Cursor MCP config.
+/// Where to write the MCP config. Codex retains its global location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "kebab-case")]
 pub enum SetupScope {
-    /// Project-local `.cursor/mcp.json` (recommended).
+    /// Project-local settings (default).
     Project,
-    /// Global `~/.cursor/mcp.json`.
+    /// User-level settings.
     Global,
 }
 
@@ -82,26 +96,105 @@ fn home_dir() -> Result<PathBuf> {
         .context("cannot locate home directory")
 }
 
-fn cursor_config_path(opts: &SetupOptions) -> Result<PathBuf> {
-    match opts.scope {
-        SetupScope::Global => Ok(home_dir()?.join(".cursor").join("mcp.json")),
-        SetupScope::Project => {
-            let base = match &opts.dir {
-                Some(dir) => dir.clone(),
-                None => std::env::current_dir().context("resolve current directory")?,
-            };
-            Ok(base.join(".cursor").join("mcp.json"))
+fn json_config_path(client: SetupTarget, opts: &SetupOptions) -> Result<PathBuf> {
+    use SetupTarget::*;
+    let global = opts.scope == SetupScope::Global;
+    let base = if global {
+        home_dir()?
+    } else if let Some(dir) = &opts.dir {
+        dir.clone()
+    } else {
+        std::env::current_dir().context("resolve current directory")?
+    };
+    let relative = match client {
+        Cursor => ".cursor/mcp.json",
+        Gemini => ".gemini/settings.json",
+        Qwen => ".qwen/settings.json",
+        Claude if global => ".claude.json",
+        Copilot if global => {
+            let dir = std::env::var_os("COPILOT_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| base.join(".copilot"));
+            return Ok(dir.join("mcp-config.json"));
         }
-    }
+        Claude | Copilot => ".mcp.json",
+        Antigravity if global => ".gemini/config/mcp_config.json",
+        Antigravity => ".agents/mcp_config.json",
+        Vscode if global => {
+            let dirs =
+                directories::BaseDirs::new().context("cannot locate user config directory")?;
+            return Ok(dirs.config_dir().join("Code/User/mcp.json"));
+        }
+        Vscode => ".vscode/mcp.json",
+        Both | Codex => anyhow::bail!("expected a single JSON client"),
+    };
+    Ok(base.join(relative))
 }
 
 fn codex_config_path() -> Result<PathBuf> {
     Ok(home_dir()?.join(".codex").join("config.toml"))
 }
 
-/// Merge (or insert) the `drs` server into a Cursor `mcp.json` document.
-async fn configure_cursor(opts: &SetupOptions, exe: &str, args: &[String]) -> Result<Value> {
-    let path = cursor_config_path(opts)?;
+fn object_entry<'a>(
+    obj: &'a mut Map<String, Value>,
+    key: &str,
+) -> Result<&'a mut Map<String, Value>> {
+    obj.entry(key)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| format!("expected an object at {key}"))
+}
+
+/// Only replace the fields managed by drs. In particular, keep user restrictions
+/// such as includeTools/excludeTools and never enable automatic approval.
+fn merge_stdio(
+    root: &mut Value,
+    client: SetupTarget,
+    opts: &SetupOptions,
+    exe: &str,
+    args: &[String],
+) -> Result<bool> {
+    let key = if client == SetupTarget::Vscode {
+        "servers"
+    } else {
+        "mcpServers"
+    };
+    let servers = object_entry(root.as_object_mut().context("expected a JSON object")?, key)?;
+    let existed = servers.contains_key(&opts.name);
+    let entry = object_entry(servers, &opts.name)?;
+    ensure!(
+        !["url", "httpUrl", "serverUrl"]
+            .iter()
+            .any(|k| entry.contains_key(*k))
+            && entry
+                .get("type")
+                .is_none_or(|v| v == "stdio" || v == "local"),
+        "not a stdio server: {}; choose another --name",
+        opts.name
+    );
+    if matches!(
+        client,
+        SetupTarget::Claude | SetupTarget::Copilot | SetupTarget::Vscode
+    ) {
+        entry.insert("type".into(), json!("stdio"));
+    }
+    if client == SetupTarget::Copilot {
+        entry.entry("tools").or_insert_with(|| json!(["*"]));
+    }
+    entry.insert("command".into(), json!(exe));
+    entry.insert("args".into(), json!(args));
+    object_entry(entry, "env")?.insert("DRS_MCP_TOOLS".into(), json!(tools_env_value(opts.tools)));
+    Ok(existed)
+}
+
+async fn configure_json(
+    client: SetupTarget,
+    opts: &SetupOptions,
+    exe: &str,
+    args: &[String],
+) -> Result<Value> {
+    let path = json_config_path(client, opts)?;
     let mut root: Value = if path.exists() {
         let text = tokio::fs::read_to_string(&path)
             .await
@@ -116,28 +209,8 @@ async fn configure_cursor(opts: &SetupOptions, exe: &str, args: &[String]) -> Re
         json!({})
     };
 
-    if !root.is_object() {
-        anyhow::bail!("{} is not a JSON object", path.display());
-    }
-    let obj = root.as_object_mut().unwrap();
-    let servers = obj
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !servers.is_object() {
-        anyhow::bail!("mcpServers in {} is not an object", path.display());
-    }
-    let servers = servers.as_object_mut().unwrap();
-    let existed = servers.contains_key(&opts.name);
-    servers.insert(
-        opts.name.clone(),
-        json!({
-            "command": exe,
-            "args": args,
-            "env": {
-                "DRS_MCP_TOOLS": tools_env_value(opts.tools),
-            },
-        }),
-    );
+    let existed = merge_stdio(&mut root, client, opts, exe, args)
+        .with_context(|| format!("merge MCP config in {}", path.display()))?;
 
     if !opts.dry_run {
         if let Some(parent) = path.parent() {
@@ -150,7 +223,7 @@ async fn configure_cursor(opts: &SetupOptions, exe: &str, args: &[String]) -> Re
     }
 
     Ok(json!({
-        "client": "cursor",
+        "client": client.to_possible_value().expect("named client").get_name(),
         "path": path.display().to_string(),
         "action": if existed { "updated" } else { "created" },
         "scope": match opts.scope { SetupScope::Global => "global", SetupScope::Project => "project" },
@@ -217,38 +290,179 @@ async fn configure_codex(opts: &SetupOptions, exe: &str, args: &[String]) -> Res
 
 pub async fn run_setup(opts: SetupOptions) -> Result<JsonResponse> {
     let exe = drs_exe();
-    let args = server_args(opts.backend, opts.headless);
+    ensure!(!opts.name.trim().is_empty(), "empty server name");
+    let mut args = server_args(opts.backend, opts.headless);
+    // Legacy targets keep their startup semantics. New clients can probe MCP
+    // capabilities without waiting for a browser download or starting a daemon.
+    if !matches!(
+        opts.target,
+        SetupTarget::Both | SetupTarget::Codex | SetupTarget::Cursor
+    ) {
+        args.push("--lazy".to_string());
+    }
     let mut results = Vec::new();
 
-    if matches!(opts.target, SetupTarget::Both | SetupTarget::Cursor) {
-        results.push(configure_cursor(&opts, &exe, &args).await?);
-    }
-    if matches!(opts.target, SetupTarget::Both | SetupTarget::Codex) {
-        results.push(configure_codex(&opts, &exe, &args).await?);
+    match opts.target {
+        SetupTarget::Both => {
+            results.push(configure_json(SetupTarget::Cursor, &opts, &exe, &args).await?);
+            results.push(configure_codex(&opts, &exe, &args).await?);
+        }
+        SetupTarget::Codex => results.push(configure_codex(&opts, &exe, &args).await?),
+        client => results.push(configure_json(client, &opts, &exe, &args).await?),
     }
 
-    Ok(JsonResponse::ok(json!({
+    let mut steps = vec!["Reload the selected MCP client and check its tool list.".to_string()];
+    if opts.target == SetupTarget::Gemini {
+        steps.push("Run gemini mcp list in the project; use /mcp in a trusted workspace.".into());
+    }
+    let mut response = json!({
         "serverName": opts.name,
-        "cursorServerId": format!("user-{}", opts.name),
         "command": exe,
         "args": args,
         "tools": tools_env_value(opts.tools),
         "dryRun": opts.dry_run,
         "configured": results,
-        "nextSteps": [
-            "restart Cursor / Codex so the new MCP server is picked up",
-            format!(
-                "in Cursor agents the server id is usually `user-{}` (config key `{}`)",
-                opts.name, opts.name
-            ),
-            "then ask the agent to use the `drs` browser tools for hard-to-get web data",
-        ],
-    })))
+        "nextSteps": steps,
+    });
+    if matches!(opts.target, SetupTarget::Both | SetupTarget::Cursor) {
+        response["cursorServerId"] = json!(format!("user-{}", opts.name));
+    }
+    Ok(JsonResponse::ok(response))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project(target: SetupTarget, dir: PathBuf) -> SetupOptions {
+        SetupOptions {
+            target,
+            scope: SetupScope::Project,
+            dir: Some(dir),
+            backend: BackendKind::Cdp,
+            headless: true,
+            name: "drs".into(),
+            tools: McpToolset::Core,
+            dry_run: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn project_targets_preserve_settings_and_are_idempotent() {
+        use SetupTarget::*;
+        let dir = std::env::temp_dir().join(format!("drs-mcp-{}", rand::random::<u64>()));
+        for (client, key, rel) in [
+            (Gemini, "gemini", ".gemini/settings.json"),
+            (Qwen, "qwen", ".qwen/settings.json"),
+            (Claude, "claude", ".mcp.json"),
+            (Copilot, "copilot", ".mcp.json"),
+            (Antigravity, "antigravity", ".agents/mcp_config.json"),
+            (Vscode, "vscode", ".vscode/mcp.json"),
+        ] {
+            let base = dir.join(key);
+            let file = base.join(rel);
+            let mut opts = project(client, base.clone());
+            opts.dry_run = true;
+            let preview = run_setup(opts).await.unwrap().data.unwrap();
+            assert_eq!(preview["configured"][0]["client"], key);
+            assert_eq!(preview["configured"][0]["written"], false);
+            assert_eq!(preview["configured"][0]["path"], file.display().to_string());
+            assert!(preview.get("cursorServerId").is_none());
+            assert!(!base.exists());
+
+            let field = if client == Vscode {
+                "servers"
+            } else {
+                "mcpServers"
+            };
+            let mut doc = json!({"theme":"keep"});
+            doc[field] = json!({
+                "other":{"command":"keep"},
+                "custom":{"env":{"EXTRA":"keep"},"excludeTools":["browser_click"],"timeout":5000}
+            });
+            tokio::fs::create_dir_all(file.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&file, doc.to_string()).await.unwrap();
+            let mut before = None;
+            for _ in 0..2 {
+                let mut opts = project(client, base.clone());
+                opts.name = "custom".to_owned();
+                opts.tools = McpToolset::Browser;
+                opts.headless = false;
+                let data = run_setup(opts).await.unwrap().data.unwrap();
+                assert_eq!(data["configured"][0]["action"], "updated");
+                let bytes = tokio::fs::read(&file).await.unwrap();
+                let after: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(after["theme"], "keep");
+                assert_eq!(after[field]["other"], doc[field]["other"]);
+                let entry = &after[field]["custom"];
+                assert_eq!(entry["command"], drs_exe());
+                assert_eq!(entry["args"], json!(["mcp", "--backend", "cdp", "--lazy"]));
+                assert_eq!(
+                    entry["env"],
+                    json!({"EXTRA":"keep","DRS_MCP_TOOLS":"browser"})
+                );
+                assert_eq!(entry["excludeTools"], json!(["browser_click"]));
+                assert_eq!(entry["timeout"], 5000);
+                assert!(entry.get("trust").is_none());
+                if matches!(client, Claude | Copilot | Vscode) {
+                    assert_eq!(entry["type"], "stdio");
+                }
+                if client == Copilot {
+                    assert_eq!(entry["tools"], json!(["*"]));
+                }
+                if let Some(prev) = before.replace(bytes.clone()) {
+                    assert_eq!(prev, bytes);
+                }
+            }
+        }
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_refuses_invalid_settings_or_remote_collision_without_writing() {
+        let dir = std::env::temp_dir().join(format!("drs-bad-mcp-{}", rand::random::<u64>()));
+        let file = dir.join(".gemini/settings.json");
+        tokio::fs::create_dir_all(file.parent().unwrap())
+            .await
+            .unwrap();
+        for bad in [
+            "{",
+            "[]",
+            r#"{"mcpServers":[]}"#,
+            r#"{"mcpServers":{"drs":{"env":false}}}"#,
+            r#"{"mcpServers":{"drs":{"httpUrl":"remote"}}}"#,
+        ] {
+            tokio::fs::write(&file, bad).await.unwrap();
+            assert!(
+                run_setup(project(SetupTarget::Gemini, dir.clone()))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), bad);
+        }
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[test]
+    fn global_paths_ignore_project_dir() {
+        use SetupTarget::*;
+        for (client, rel) in [
+            (Gemini, ".gemini/settings.json"),
+            (Qwen, ".qwen/settings.json"),
+            (Claude, ".claude.json"),
+            (Antigravity, ".gemini/config/mcp_config.json"),
+            (Cursor, ".cursor/mcp.json"),
+        ] {
+            let mut opts = project(client, PathBuf::from("unused"));
+            opts.scope = SetupScope::Global;
+            assert_eq!(
+                json_config_path(client, &opts).unwrap(),
+                home_dir().unwrap().join(rel)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn cursor_config_merges_without_clobbering() {
@@ -261,24 +475,21 @@ mod tests {
             .await
             .unwrap();
 
-        let opts = SetupOptions {
-            target: SetupTarget::Cursor,
-            scope: SetupScope::Project,
-            dir: Some(dir.clone()),
-            backend: BackendKind::Cdp,
-            headless: true,
-            name: "drs".to_string(),
-            tools: McpToolset::Core,
-            dry_run: false,
-        };
-        configure_cursor(&opts, "/abs/drs", &server_args(BackendKind::Cdp, true))
+        let data = run_setup(project(SetupTarget::Cursor, dir.clone()))
             .await
+            .unwrap()
+            .data
             .unwrap();
+        assert_eq!(data["cursorServerId"], "user-drs");
+        assert_eq!(
+            data["args"],
+            json!(["mcp", "--backend", "cdp", "--headless"])
+        );
 
         let text = tokio::fs::read_to_string(&cfg).await.unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["mcpServers"]["other"]["command"], "x");
-        assert_eq!(value["mcpServers"]["drs"]["command"], "/abs/drs");
+        assert_eq!(value["mcpServers"]["drs"]["command"], drs_exe());
         assert_eq!(value["mcpServers"]["drs"]["args"][0], "mcp");
         assert_eq!(value["mcpServers"]["drs"]["env"]["DRS_MCP_TOOLS"], "core");
         let _ = tokio::fs::remove_dir_all(&dir).await;
