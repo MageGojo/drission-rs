@@ -40,8 +40,16 @@ pub async fn run_server(
         state_file.pid
     );
 
+    // The browser can exit without a final RPC. Reap it even with idle shutdown disabled.
+    let mut child_check = tokio::time::interval(Duration::from_secs(1));
+    child_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = child_check.tick() => {
+                if browser.try_lock().is_ok_and(|guard| guard.browser_exited()) {
+                    break;
+                }
+            }
             accept = listener.accept() => {
                 let (stream, _) = accept?;
                 let browser = browser.clone();
@@ -277,14 +285,20 @@ async fn handle_connection(
     let response = match serde_json::from_str::<DaemonRequest>(line.trim()) {
         Ok(req) if req.token == token => {
             let mut guard = browser.lock().await;
-            match guard.execute(req.command).await {
-                Ok(result) => {
-                    if result.stop {
-                        let _ = stop_tx.send(true);
+            if guard.browser_exited() {
+                // Never report a dead browser as healthy from cached tab metadata.
+                let _ = stop_tx.send(true);
+                JsonResponse::err("browser_exited", "managed browser exited", None)
+            } else {
+                match guard.execute(req.command).await {
+                    Ok(result) => {
+                        if result.stop {
+                            let _ = stop_tx.send(true);
+                        }
+                        JsonResponse::ok(result.data)
                     }
-                    JsonResponse::ok(result.data)
+                    Err(e) => JsonResponse::err("command_failed", e.to_string(), None),
                 }
-                Err(e) => JsonResponse::err("command_failed", e.to_string(), None),
             }
         }
         Ok(_) => JsonResponse::err(

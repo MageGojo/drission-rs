@@ -63,6 +63,15 @@ impl BrowserState {
         Ok(state)
     }
 
+    pub fn browser_exited(&self) -> bool {
+        match &self.browser {
+            #[cfg(feature = "cdp")]
+            BackendBrowser::Cdp(browser) => browser.child_exited(),
+            #[cfg(feature = "camoufox")]
+            BackendBrowser::Camoufox(_) => false,
+        }
+    }
+
     pub async fn execute(&mut self, command: EngineCommand) -> Result<EngineResult> {
         let data = match command {
             EngineCommand::Status => self.status().await?,
