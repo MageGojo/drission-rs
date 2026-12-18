@@ -87,6 +87,10 @@ macOS 下，即使用独立 profile，Dock 也可能把打开请求交给同一�
 2. 系统或用户 `Applications` 下的 Chrome for Testing。
 3. 已缓存的测试版；未命中则下载 Stable。失败时返回错误，不回退到日常 Chrome。
 
+默认在 `$DRISSION_CACHE/chrome/macos-headless/` 准备带 `LSBackgroundOnly = true` 的后台应用副本，不修改原应用。复制或签名失败时启动会报错，不会偷偷改用前台应用。显式设置 `DRISSION_MACOS_DOCK=1` 可使用原应用，此时可能显示 Dock 图标。
+
+同一个 `DRS_CLI_DIR` 下，请用 `drs ensure-serve --headless` 复用服务。macOS 上重复执行 `serve` 会报错，不会关闭别人正在使用的会话。浏览器意外退出后，即使关闭空闲回收，服务也会回收子进程并清除本实例状态；下次 MCP 调用会重新启动服务。
+
 离线环境可预置上文的缓存，或把官方压缩包放在 `$DRISSION_CACHE/chrome/chrome-<platform>.zip`。
 也可在联网时调用 `drission::cdp::fetch::ensure_chrome_for_launch(true).await?` 提前准备。
 有头模式和其他平台仍按原顺序定位。升级后，已运行的旧 daemon 需先用 `drs stop` 停止，下一次启动才会使用新规则。

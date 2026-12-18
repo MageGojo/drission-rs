@@ -25,6 +25,7 @@ pub struct BrowserState {
     active: Option<u64>,
     active_context: Option<String>,
     next_tab_id: u64,
+    stopped: bool,
 }
 
 struct TabSlot {
@@ -57,10 +58,36 @@ impl BrowserState {
             active: None,
             active_context: None,
             next_tab_id: 1,
+            stopped: false,
         };
         let tab = state.browser.new_tab(None).await?;
         state.insert_tab(tab, None);
         Ok(state)
+    }
+
+    /// Idempotently close the managed browser so daemon idle-reclaim, signal
+    /// exit, and explicit `drs stop` can all safely run teardown.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        self.browser.quit().await
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// True while an explicit recording / HAR replay / network route is active
+    /// so idle auto-reclaim does not interrupt interactive capture sessions.
+    pub fn has_active_session_guard(&self) -> bool {
+        self.tabs.iter().any(|slot| {
+            slot.recorder.is_some()
+                || slot.codegen.is_some()
+                || slot.har_player.is_some()
+                || !slot.routes.is_empty()
+        })
     }
 
     pub fn browser_exited(&self) -> bool {
@@ -77,7 +104,7 @@ impl BrowserState {
             EngineCommand::Status => self.status().await?,
             EngineCommand::Stop => {
                 let tabs = self.tabs.len();
-                self.browser.quit().await?;
+                self.shutdown().await?;
                 return Ok(EngineResult {
                     data: json!({ "stopping": true, "tabs": tabs }),
                     stop: true,

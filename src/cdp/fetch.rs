@@ -108,20 +108,55 @@ pub async fn ensure_chrome() -> Result<PathBuf> {
 }
 
 /// 按启动模式预取 Chromium。macOS 无头默认只用独立的 Chrome for Testing,
+/// 并准备带 `LSBackgroundOnly = true` 的后台 `.app` 副本,让无头进程作为后台应用启动;
 /// 仍尊重显式 CHROME_BIN / DRISSION_CHROME。其它情况与 [`ensure_chrome`] 一致。
 pub async fn ensure_chrome_for_launch(headless: bool) -> Result<PathBuf> {
-    if let Some(p) = super::locate::chrome_path_for_launch(headless) {
+    let resolved = if let Some(p) = super::locate::chrome_path_for_launch(headless) {
         tracing::debug!(path = %p.display(), "使用系统已定位的 Chrome");
-        return Ok(p);
+        p
+    } else {
+        let platform = cft_platform()?;
+        let result = download_chrome_for(platform, DEFAULT_CHANNEL).await;
+        if cfg!(target_os = "macos") && headless {
+            result.map_err(|e| Error::msg(format!(
+                "CDP: macOS 无头模式需要独立的 Chrome for Testing,请检查下载或用 DRISSION_CHROME 指定测试版可执行文件: {e}"
+            )))?
+        } else {
+            result?
+        }
+    };
+    if headless {
+        prepare_headless_exe(&resolved).await
+    } else {
+        Ok(resolved)
     }
-    let platform = cft_platform()?;
-    let result = download_chrome_for(platform, DEFAULT_CHANNEL).await;
-    if cfg!(target_os = "macos") && headless {
-        return result.map_err(|e| Error::msg(format!(
-            "CDP: macOS 无头模式需要独立的 Chrome for Testing,请检查下载或用 DRISSION_CHROME 指定测试版可执行文件: {e}"
-        )));
+}
+
+/// 为无头启动准备可执行文件:macOS 下若目标位于 `.app/Contents/MacOS/<exe>` 应用包内
+/// 且未声明 `LSBackgroundOnly = true`,在缓存目录克隆一份带 `LSBackgroundOnly = true` 并重签名的
+/// 后台应用包,防止 `--headless=new` 注册到 LaunchServices 后出现在 Dock 栏 / 最近使用区。
+/// 非 `.app` 二进制(如 `/usr/bin/false` 或 `chrome-headless-shell`)与非 macOS 平台原样返回。
+pub(crate) async fn prepare_headless_exe(exe: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(
+            std::env::var("DRISSION_MACOS_DOCK").ok().as_deref(),
+            Some("1") | Some("true") | Some("on")
+        ) {
+            return Ok(exe.to_path_buf());
+        }
+        // A visible fallback silently reintroduces the Dock collision. Only the
+        // explicit opt-out above may launch the unmodified app bundle.
+        let exe_owned = exe.to_path_buf();
+        tokio::task::spawn_blocking(move || prepare_macos_headless_bundle_sync(&exe_owned))
+            .await
+            .map_err(|e| Error::msg(format!("macOS 无头应用包准备任务失败: {e}")))?
+            .map_err(|e| Error::msg(format!("macOS 无头应用包准备失败,未启动原应用: {e}")))
     }
-    result
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(exe.to_path_buf())
+    }
 }
 
 /// 确保**指定平台**的 Chrome for Testing 已下载到缓存,返回其可执行文件路径。
@@ -405,6 +440,365 @@ fn ensure_executable_bit(path: &Path) {
     }
 }
 
+/// 解析 macOS `<App>.app/Contents/MacOS/<exe>` 结构,返回 `(<App>.app, Info.plist, <exe_name>)`。
+#[cfg(target_os = "macos")]
+fn macos_app_bundle_parts(exe: &Path) -> Option<(PathBuf, PathBuf, std::ffi::OsString)> {
+    if !exe.is_file() {
+        return None;
+    }
+    let exe_name = exe.file_name()?.to_os_string();
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension()?.to_str()? != "app" {
+        return None;
+    }
+    let plist = contents_dir.join("Info.plist");
+    if !plist.is_file() {
+        return None;
+    }
+    Some((app_dir.to_path_buf(), plist, exe_name))
+}
+
+#[cfg(target_os = "macos")]
+fn plist_has_background_only_true(plist: &Path) -> bool {
+    std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :LSBackgroundOnly"])
+        .arg(plist)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| {
+            matches!(
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "true" | "1" | "yes"
+            )
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[cfg(target_os = "macos")]
+fn file_stamp(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{}", meta.len(), mtime)
+        }
+        Err(_) => "missing".to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_headless_bundle_sync(exe: &Path) -> Result<PathBuf> {
+    prepare_macos_headless_bundle_in(exe, &cache_root())
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_headless_bundle_in(exe: &Path, cache_base: &Path) -> Result<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+
+    let Some((app_dir, src_plist, exe_name)) = macos_app_bundle_parts(exe) else {
+        return Ok(exe.to_path_buf());
+    };
+    if plist_has_background_only_true(&src_plist) {
+        return Ok(exe.to_path_buf());
+    }
+
+    let canonical_app = std::fs::canonicalize(&app_dir).unwrap_or_else(|_| app_dir.clone());
+    let slot_hash = fnv1a64(canonical_app.as_os_str().to_string_lossy().as_bytes());
+    let headless_root = cache_base.join("chrome").join("macos-headless");
+    std::fs::create_dir_all(&headless_root)?;
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(headless_root.join(".prepare.lock"))?;
+    // 串行化并发无头启动的首次克隆与重签名,防止两个进程同时改写同一缓存副本。
+    let lock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if lock_rc != 0 {
+        return Err(Error::Other(format!(
+            "flock macos-headless lock failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    // Do not overwrite a v1 copy in use. LSUIElement made Chromium 159
+    // fail to resolve icudtl.dat before the debugging endpoint was ready.
+    let slot_dir = headless_root.join(format!("v2-{slot_hash:016x}"));
+    std::fs::create_dir_all(&slot_dir)?;
+    let app_name = app_dir
+        .file_name()
+        .ok_or_else(|| Error::Other("invalid .app bundle name".to_string()))?;
+    let target_app = slot_dir.join(app_name);
+    let target_exe = target_app.join("Contents").join("MacOS").join(&exe_name);
+    let stamp_path = slot_dir.join(".stamp-v2");
+    let expected_stamp = format!(
+        "v2|{}|{}|{}",
+        canonical_app.display(),
+        file_stamp(exe),
+        file_stamp(&src_plist)
+    );
+
+    if target_exe.is_file()
+        && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(expected_stamp.as_str())
+        && plist_has_background_only_true(&target_app.join("Contents").join("Info.plist"))
+    {
+        return Ok(target_exe);
+    }
+
+    let staging_dir = slot_dir.join(format!(".staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::create_dir_all(&staging_dir)?;
+    let staging_app = staging_dir.join(app_name);
+
+    let build_res = (|| -> Result<()> {
+        clone_macos_app_bundle(&app_dir, &staging_app)?;
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .arg("-cr")
+            .arg(&staging_app)
+            .status();
+
+        let staging_plist = staging_app.join("Contents").join("Info.plist");
+        let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Delete :LSBackgroundOnly"])
+            .arg(&staging_plist)
+            .output();
+        let add_out = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Add :LSBackgroundOnly bool true"])
+            .arg(&staging_plist)
+            .output()?;
+        if !add_out.status.success() {
+            return Err(Error::Other(format!(
+                "PlistBuddy Add LSBackgroundOnly failed: {}",
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            )));
+        }
+
+        if !plist_has_background_only_true(&staging_plist) {
+            return Err(Error::msg("macOS 后台应用标记校验失败"));
+        }
+        codesign_macos_chromium_bundle(&staging_app)?;
+        Ok(())
+    })();
+
+    if let Err(e) = build_res {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(e);
+    }
+
+    let _ = std::fs::remove_dir_all(&target_app);
+    std::fs::rename(&staging_app, &target_app)?;
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::write(&stamp_path, expected_stamp.as_bytes())?;
+    ensure_executable_bit(&target_exe);
+    Ok(target_exe)
+}
+
+#[cfg(target_os = "macos")]
+fn clone_macos_app_bundle(src_app: &Path, dst_app: &Path) -> Result<()> {
+    // 同卷 APFS 优先走 `cp -cR`(clonefile 写时复制,零额外磁盘块、毫秒级完成,且完整保留符号链接)。
+    let cow = std::process::Command::new("/bin/cp")
+        .arg("-cR")
+        .arg(src_app)
+        .arg(dst_app)
+        .output();
+    if matches!(cow, Ok(ref out) if out.status.success()) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_dir_all(dst_app);
+    let out = std::process::Command::new("/bin/cp")
+        .arg("-a")
+        .arg(src_app)
+        .arg(dst_app)
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::Other(format!(
+            "cp -a {} -> {} failed: {}",
+            src_app.display(),
+            dst_app.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_codesign_adhoc(target: &Path) -> Result<()> {
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--preserve-metadata=entitlements", "--sign", "-"])
+        .arg(target)
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::Other(format!(
+            "codesign {} failed: {}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_real_entry(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// 由内向外对 Chromium `.app` 包执行保留权限(`allow-jit` 等)的 ad-hoc 重签名:
+/// 1. `Libraries/*.dylib|*.so` → 2. `Helpers` 下独立可执行文件与嵌套 `Helper*.app` →
+/// 3. `*.framework` → 4. `XPCServices`/`Library/LaunchServices` → 5. 顶层 `.app`,
+/// 确保修改 `Info.plist` 后主进程与所有 Helper 子进程签名身份一致,满足 macOS arm64 与
+/// Chromium `MachPortRendezvous` 校验。
+#[cfg(target_os = "macos")]
+fn codesign_macos_chromium_bundle(app_dir: &Path) -> Result<()> {
+    fn sign_dylibs_recursive(dir: &Path) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !is_real_entry(&p) {
+                continue;
+            }
+            if p.is_dir() {
+                sign_dylibs_recursive(&p)?;
+            } else if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("dylib") | Some("so")
+            ) {
+                run_codesign_adhoc(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sign_helpers_dir(helpers_dir: &Path) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(helpers_dir) else {
+            return Ok(());
+        };
+        let mut helper_apps = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !is_real_entry(&p) {
+                continue;
+            }
+            if p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app") {
+                helper_apps.push(p);
+            } else if p.is_file() {
+                run_codesign_adhoc(&p)?;
+            }
+        }
+        for helper_app in helper_apps {
+            sign_dylibs_recursive(&helper_app)?;
+            run_codesign_adhoc(&helper_app)?;
+        }
+        Ok(())
+    }
+
+    let contents = app_dir.join("Contents");
+    let frameworks_dir = contents.join("Frameworks");
+    if frameworks_dir.is_dir() && is_real_entry(&frameworks_dir) {
+        if let Ok(entries) = std::fs::read_dir(&frameworks_dir) {
+            let mut frameworks = Vec::new();
+            let mut nested_apps = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !is_real_entry(&p) {
+                    continue;
+                }
+                match p.extension().and_then(|e| e.to_str()) {
+                    Some("framework") if p.is_dir() => frameworks.push(p),
+                    Some("app") if p.is_dir() => nested_apps.push(p),
+                    Some("dylib") | Some("so") if p.is_file() => run_codesign_adhoc(&p)?,
+                    _ if p.is_file() => run_codesign_adhoc(&p)?,
+                    _ => {}
+                }
+            }
+            for nested_app in nested_apps {
+                sign_dylibs_recursive(&nested_app)?;
+                run_codesign_adhoc(&nested_app)?;
+            }
+            for fw in frameworks {
+                let versions_dir = fw.join("Versions");
+                if versions_dir.is_dir() && is_real_entry(&versions_dir) {
+                    if let Ok(vers) = std::fs::read_dir(&versions_dir) {
+                        for ver in vers.flatten() {
+                            let vp = ver.path();
+                            // 跳过 `Versions/Current` 符号链接,避免同一版本目录重复签名。
+                            if !is_real_entry(&vp) || !vp.is_dir() {
+                                continue;
+                            }
+                            sign_dylibs_recursive(&vp.join("Libraries"))?;
+                            sign_helpers_dir(&vp.join("Helpers"))?;
+                        }
+                    }
+                } else {
+                    sign_dylibs_recursive(&fw)?;
+                    sign_helpers_dir(&fw.join("Helpers"))?;
+                }
+                run_codesign_adhoc(&fw)?;
+            }
+        }
+    }
+
+    for sub in [
+        contents.join("XPCServices"),
+        contents.join("Library").join("LaunchServices"),
+    ] {
+        if sub.is_dir() && is_real_entry(&sub) {
+            if let Ok(entries) = std::fs::read_dir(&sub) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if is_real_entry(&p) {
+                        run_codesign_adhoc(&p)?;
+                    }
+                }
+            }
+        }
+    }
+
+    run_codesign_adhoc(app_dir)?;
+
+    let verify = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app_dir)
+        .output()?;
+    if !verify.status.success() {
+        return Err(Error::Other(format!(
+            "codesign verify {} failed: {}",
+            app_dir.display(),
+            String::from_utf8_lossy(&verify.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +846,157 @@ mod tests {
             Some(exe.as_path())
         );
         assert!(find_executable(&base, "no-such-file").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_headless_bundle_sets_background_only_and_preserves_nested_signing() {
+        let base = std::env::temp_dir().join(format!(
+            "drission_macos_hl_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src_root = base.join("src");
+        let cache_dir = base.join("cache");
+
+        // 非 .app 可执行文件必须原样返回且不创建无头缓存包。
+        assert_eq!(
+            prepare_macos_headless_bundle_in(Path::new("/usr/bin/false"), &cache_dir)
+                .expect("non-bundle binary"),
+            PathBuf::from("/usr/bin/false")
+        );
+
+        // 构造带嵌套 Framework/Versions/A/Helpers/Helper.app + Versions/Current 符号链接的模拟 Chromium 包。
+        let app = src_root.join("Google Chrome for Testing.app");
+        let macos_dir = app.join("Contents").join("MacOS");
+        let fw_ver_a = app
+            .join("Contents")
+            .join("Frameworks")
+            .join("Google Chrome for Testing Framework.framework")
+            .join("Versions")
+            .join("A");
+        let helper_macos = fw_ver_a
+            .join("Helpers")
+            .join("Google Chrome for Testing Helper (Renderer).app")
+            .join("Contents")
+            .join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&helper_macos).unwrap();
+
+        let write_macho = |dst: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            let bytes = std::fs::read("/bin/echo").expect("read /bin/echo");
+            std::fs::write(dst, bytes).expect("write test binary");
+            std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod +x");
+        };
+        let main_exe = macos_dir.join("Google Chrome for Testing");
+        write_macho(&main_exe);
+        let crashpad = fw_ver_a.join("Helpers").join("chrome_crashpad_handler");
+        write_macho(&crashpad);
+        let helper_exe = helper_macos.join("Google Chrome for Testing Helper (Renderer)");
+        write_macho(&helper_exe);
+        write_macho(&fw_ver_a.join("Google Chrome for Testing Framework"));
+
+        let plist_xml = |exe_name: &str, bundle_id: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>{exe_name}</string>
+  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+</dict>
+</plist>
+"#
+            )
+        };
+        std::fs::write(
+            app.join("Contents").join("Info.plist"),
+            plist_xml("Google Chrome for Testing", "com.google.chrome.for.testing"),
+        )
+        .unwrap();
+        std::fs::write(
+            helper_macos.parent().unwrap().join("Info.plist"),
+            plist_xml(
+                "Google Chrome for Testing Helper (Renderer)",
+                "com.google.chrome.for.testing.helper.renderer",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(fw_ver_a.join("Resources")).unwrap();
+        std::fs::write(
+            fw_ver_a.join("Resources").join("Info.plist"),
+            plist_xml(
+                "Google Chrome for Testing Framework",
+                "com.google.chrome.for.testing.framework",
+            ),
+        )
+        .unwrap();
+
+        let versions_dir = fw_ver_a.parent().unwrap();
+        std::os::unix::fs::symlink("A", versions_dir.join("Current")).unwrap();
+
+        let prepared_exe =
+            prepare_macos_headless_bundle_in(&main_exe, &cache_dir).expect("prepare bundle");
+        assert_ne!(
+            prepared_exe, main_exe,
+            "应切换到带 LSBackgroundOnly 的缓存副本"
+        );
+        assert!(prepared_exe.is_file());
+
+        // 原包不得被污染(保持有头模式可用)。
+        assert!(!plist_has_background_only_true(
+            &app.join("Contents").join("Info.plist")
+        ));
+
+        let prepared_app = prepared_exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("prepared .app root");
+        assert!(plist_has_background_only_true(
+            &prepared_app.join("Contents").join("Info.plist")
+        ));
+
+        let ui_element = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :LSUIElement"])
+            .arg(prepared_app.join("Contents/Info.plist"))
+            .output()
+            .unwrap();
+        assert!(
+            !ui_element.status.success(),
+            "must not turn the browser into a UI agent"
+        );
+        let verify = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(prepared_app)
+            .output()
+            .unwrap();
+        assert!(
+            verify.status.success(),
+            "codesign verify failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+
+        let run = std::process::Command::new(&prepared_exe)
+            .arg("headless-ok")
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "headless-ok");
+
+        // 第二次调用应直接命中 stamp 缓存,返回同一路径。
+        let prepared_again =
+            prepare_macos_headless_bundle_in(&main_exe, &cache_dir).expect("reuse cached bundle");
+        assert_eq!(prepared_again, prepared_exe);
 
         let _ = std::fs::remove_dir_all(&base);
     }

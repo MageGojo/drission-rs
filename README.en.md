@@ -109,7 +109,7 @@ drs --json stop
 
 `snapshot` returns an outline. Each control has a `ref` such as `e1`. Click the ref from that snapshot. `--json` is for scripts.
 
-`stop` ends the background process and the browser. Cookies stay in the on-disk profile and are available on the next `ensure-serve`.
+`stop` ends the background process and the browser; if you forget to call `stop`, the daemon automatically reclaims the browser after 5 minutes of inactivity (or 60 seconds once all tabs are closed; pass `--idle-timeout-secs 0` or `DRS_IDLE_TIMEOUT_SECS=0` to disable). On macOS, headless sessions run from an `LSBackgroundOnly` background app copy so no Dock icon appears. Cookies stay in the on-disk profile and are available on the next `ensure-serve`.
 
 When upgrading on macOS, run `drs stop` once, then restart MCP or run `drs ensure-serve --headless`. Explicit `binary_path`, `CHROME_BIN`, and `DRISSION_CHROME` overrides take precedence. Avoid pointing them at your everyday Chrome.
 

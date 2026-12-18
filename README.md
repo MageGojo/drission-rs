@@ -111,7 +111,7 @@ drs --json stop
 
 `snapshot` 返回页面大纲，每个可操作的元素带有 `ref=e1` 这样的编号。点击时使用当次返回的编号。`--json` 便于脚本读取。
 
-`stop` 会结束后台进程和浏览器。登录状态写在磁盘上的 profile 里，下次 `ensure-serve` 仍然可用。
+`stop` 会结束后台进程和浏览器；若忘记执行 `stop`，后台进程也会在空闲 5 分钟（全部标签关闭后 60 秒）后自动收回浏览器（可用 `--idle-timeout-secs 0` 或 `DRS_IDLE_TIMEOUT_SECS=0` 关闭自动回收）。macOS 无头模式自动使用带 `LSBackgroundOnly` 标记的后台测试版应用包，不会出现在 Dock 栏。登录状态写在磁盘上的 profile 里，下次 `ensure-serve` 仍然可用。
 
 macOS 从旧版升级时，先执行一次 `drs stop`，再重启 MCP 或运行 `drs ensure-serve --headless`。如果设置了 `CHROME_BIN`、`DRISSION_CHROME` 或库的 `binary_path`，请确认它们没有指向日常 Chrome。[离线准备测试版](docs/Chrome自动下载.md)
 

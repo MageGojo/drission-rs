@@ -28,14 +28,26 @@ async fn main() -> Result<()> {
             engine::validate_backend_or_bail(args.backend)?;
             let user_data_dir =
                 resolve_runtime_dir(args.user_data_dir, args.profile, args.profile_root)?;
-            daemon::run_server(args.backend, args.headless, user_data_dir).await?;
+            daemon::run_server(
+                args.backend,
+                args.headless,
+                user_data_dir,
+                args.idle_timeout_secs,
+            )
+            .await?;
             Ok(())
         }
         Command::EnsureServe(args) => {
             engine::validate_backend_or_bail(args.backend)?;
             let user_data_dir =
                 resolve_runtime_dir(args.user_data_dir, args.profile, args.profile_root)?;
-            let state = daemon::ensure_daemon(args.backend, args.headless, user_data_dir).await?;
+            let state = daemon::ensure_daemon(
+                args.backend,
+                args.headless,
+                user_data_dir,
+                args.idle_timeout_secs,
+            )
+            .await?;
             let response = JsonResponse::ok(serde_json::json!({
                 "ready": true,
                 "endpoint": state.endpoint(),
@@ -56,6 +68,7 @@ async fn main() -> Result<()> {
                 args.standalone,
                 args.lazy,
                 args.tools,
+                args.idle_timeout_secs,
             )
             .await?;
             Ok(())
@@ -909,6 +922,7 @@ async fn main() -> Result<()> {
                     cli.ensure.ensure_backend,
                     cli.ensure.ensure_headless,
                     user_data_dir,
+                    cli.ensure.ensure_idle_timeout_secs,
                 )
                 .await?;
             }

@@ -36,6 +36,9 @@ pub struct EnsureServeArgs {
     /// Persistent profile directory when `--ensure-serve` starts the daemon.
     #[arg(long = "ensure-user-data-dir", global = true)]
     pub ensure_user_data_dir: Option<PathBuf>,
+    /// Auto-stop daemon after this many idle seconds (default 300; 0 disables).
+    #[arg(long = "ensure-idle-timeout-secs", global = true)]
+    pub ensure_idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1164,6 +1167,9 @@ pub struct RunBrowserArgs {
     /// Root directory for `--profile` (default: `<cache>/drission/cli/profiles`).
     #[arg(long)]
     pub profile_root: Option<PathBuf>,
+    /// Auto-stop daemon and browser after this many idle seconds (default 300; 0 disables).
+    #[arg(long, env = "DRS_IDLE_TIMEOUT_SECS")]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -1218,6 +1224,9 @@ pub struct McpArgs {
     /// use `browser` / `identity` / `all` when you need the rest.
     #[arg(long, value_enum, default_value_t = McpToolset::Core, env = "DRS_MCP_TOOLS")]
     pub tools: McpToolset,
+    /// Auto-stop shared daemon after this many idle seconds (default 300; 0 disables).
+    #[arg(long, env = "DRS_IDLE_TIMEOUT_SECS")]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -3568,5 +3577,35 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_idle_timeout_flags() {
+        let serve = Cli::try_parse_from([
+            "drs",
+            "ensure-serve",
+            "--headless",
+            "--idle-timeout-secs",
+            "180",
+        ])
+        .unwrap();
+        match serve.command {
+            Command::EnsureServe(args) => {
+                assert!(args.headless);
+                assert_eq!(args.idle_timeout_secs, Some(180));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let global = Cli::try_parse_from([
+            "drs",
+            "--ensure-serve",
+            "--ensure-headless",
+            "--ensure-idle-timeout-secs",
+            "0",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(global.ensure.ensure_idle_timeout_secs, Some(0));
     }
 }

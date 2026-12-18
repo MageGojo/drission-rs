@@ -155,6 +155,7 @@ struct DaemonConfig {
     backend: BackendKind,
     headless: bool,
     user_data_dir: Option<PathBuf>,
+    idle_timeout_secs: Option<u64>,
 }
 
 /// Where the MCP browser commands actually run.
@@ -1246,6 +1247,13 @@ impl DrsMcp {
         }
     }
 
+    async fn shutdown_local_if_any(&self) {
+        if let DrsBackend::Local(state) = &self.backend {
+            let mut guard = state.lock().await;
+            let _ = guard.shutdown().await;
+        }
+    }
+
     /// Send a command to the shared daemon, transparently restarting it if it
     /// has exited since MCP started (so the AI never sees a dead browser).
     async fn exec_daemon(&self, config: &DaemonConfig, command: EngineCommand) -> JsonResponse {
@@ -1254,6 +1262,7 @@ impl DrsMcp {
                 config.backend,
                 config.headless,
                 config.user_data_dir.clone(),
+                config.idle_timeout_secs,
             )
             .await
             .is_err()
@@ -1282,6 +1291,7 @@ pub async fn run_mcp(
     standalone: bool,
     lazy: bool,
     tools: McpToolset,
+    idle_timeout_secs: Option<u64>,
 ) -> Result<()> {
     let mcp = if standalone {
         DrsMcp::standalone(backend, headless, user_data_dir, tools).await?
@@ -1292,19 +1302,28 @@ pub async fn run_mcp(
             backend,
             headless,
             user_data_dir,
+            idle_timeout_secs,
         };
         if !lazy {
             daemon::ensure_daemon(
                 config.backend,
                 config.headless,
                 config.user_data_dir.clone(),
+                config.idle_timeout_secs,
             )
             .await?;
         }
         DrsMcp::attached(config, tools)
     };
+    let shutdown_mcp = mcp.clone();
     let service = mcp.serve(stdio()).await?;
-    service.waiting().await?;
+    tokio::select! {
+        res = service.waiting() => {
+            let _ = res;
+        }
+        _ = daemon::shutdown_signal() => {}
+    }
+    shutdown_mcp.shutdown_local_if_any().await;
     Ok(())
 }
 

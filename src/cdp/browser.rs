@@ -82,7 +82,13 @@ impl ChromiumBrowser {
             return Self::launch_lightpanda(opts).await;
         }
         let exe = match opts.binary_path.clone() {
-            Some(p) => p,
+            Some(p) => {
+                if opts.headless {
+                    fetch::prepare_headless_exe(&p).await?
+                } else {
+                    p
+                }
+            }
             None => fetch::ensure_chrome_for_launch(opts.headless).await?,
         };
         let persist = opts.user_data_dir.is_some();
@@ -614,11 +620,25 @@ impl ChromiumBrowser {
 
     /// 优雅关闭:`Browser.close` + 杀子进程(自启动时)+ 清临时 profile。
     pub async fn quit(&self) -> Result<()> {
-        let _ = self.conn.send("Browser.close", json!({}), None).await;
+        if !self.child_exited() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.conn.send("Browser.close", json!({}), None),
+            )
+            .await;
+        }
         // 先从 Mutex 取出再 await(不跨 await 持锁)。
+        // 给浏览器短暂窗口完成优雅退出(落盘 Cookie 并从 macOS WindowServer/Dock 注销),
+        // 超时仍未退出再强制 kill + wait 回收,防止僵尸进程或残留 Dock 图标。
         let child = self.child.lock().ok().and_then(|mut g| g.take());
         if let Some(mut c) = child {
-            let _ = c.kill().await;
+            if tokio::time::timeout(Duration::from_millis(800), c.wait())
+                .await
+                .is_err()
+            {
+                let _ = c.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+            }
         }
         // Windows:关闭 Job → 级联终止 Chrome 渲染/GPU 等子进程(防孤儿)。
         #[cfg(windows)]
@@ -629,6 +649,24 @@ impl ChromiumBrowser {
             let _ = std::fs::remove_dir_all(d);
         }
         Ok(())
+    }
+}
+
+impl Drop for ChromiumBrowser {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.job.lock() {
+            let _ = guard.take();
+        }
+        if let Some(dir) = self.user_data_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 

@@ -15,6 +15,10 @@ pub fn state_path() -> Result<PathBuf> {
     Ok(cli_dir()?.join("drs-server.json"))
 }
 
+pub fn daemon_lock_path() -> Result<PathBuf> {
+    Ok(cli_dir()?.join("drs-server.lock"))
+}
+
 /// Stable browser profile directory reused across daemon restarts so that
 /// cookies and logged-in sessions survive. Callers may override with an
 /// explicit `--user-data-dir`.
